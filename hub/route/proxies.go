@@ -49,6 +49,21 @@ func findProxyByName(next http.Handler) http.Handler {
 		proxies := tunnel.Proxies()
 		proxy, exist := proxies[name]
 		if !exist {
+			// 兼容 v1.19.27 及以前的行为：在 tunnel.Proxies() 未命中时，回退到 proxy-provider 中按名称查找节点
+			for _, p := range tunnel.Providers() {
+				for _, item := range p.Proxies() {
+					if item.Name() == name {
+						proxy = item
+						exist = true
+						break
+					}
+				}
+				if exist {
+					break
+				}
+			}
+		}
+		if !exist {
 			render.Status(r, http.StatusNotFound)
 			render.JSON(w, r, ErrNotFound)
 			return
@@ -60,7 +75,7 @@ func findProxyByName(next http.Handler) http.Handler {
 }
 
 func getProxies(w http.ResponseWriter, r *http.Request) {
-	proxies := tunnel.Proxies()
+	proxies := proxiesWithProviders()
 	render.JSON(w, r, render.M{
 		"proxies": proxies,
 	})
@@ -157,4 +172,20 @@ func unfixedProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	render.Status(r, http.StatusBadRequest)
 	render.JSON(w, r, ErrBadRequest)
+}
+
+// proxiesWithProviders 合并 tunnel.Proxies() 与各 proxy-provider 中的节点，
+// 保持与 v1.19.27 及之前版本 /proxies 接口的兼容，同时确保代理组与静态节点优先于同名订阅节点。
+func proxiesWithProviders() map[string]C.Proxy {
+	allProxies := make(map[string]C.Proxy)
+	for _, p := range tunnel.Providers() {
+		for _, proxy := range p.Proxies() {
+			name := proxy.Name()
+			allProxies[name] = proxy
+		}
+	}
+	for name, proxy := range tunnel.Proxies() {
+		allProxies[name] = proxy
+	}
+	return allProxies
 }

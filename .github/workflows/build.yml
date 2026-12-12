@@ -1,25 +1,56 @@
 name: Build
+
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Tag version to release"
-        required: true
   push:
-    paths-ignore:
-      - "docs/**"
-      - "README.md"
-      - ".github/ISSUE_TEMPLATE/**"
     tags:
       - "v*-sshki*"
+
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
   cancel-in-progress: true
-  
-env:
-  REGISTRY: docker.io
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Resolve release tag
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION=""
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${{ github.ref_name }}"
+          else
+            # 手动选择分支触发时，检查当前 commit 是否已打有 Tag（优先匹配 v*-sshki*）
+            MATCHED_TAGS="$(git tag -l --points-at HEAD --sort=-creatordate 'v*-sshki*')"
+            VERSION="$(printf '%s\n' "${MATCHED_TAGS}" | head -n 1)"
+            if [ -z "${VERSION}" ]; then
+              ALL_TAGS="$(git tag -l --points-at HEAD --sort=-creatordate)"
+              VERSION="$(printf '%s\n' "${ALL_TAGS}" | head -n 1)"
+            fi
+          fi
+
+          if [ -z "${VERSION}" ]; then
+            COMMIT_SHA="$(git rev-parse --short HEAD)"
+            echo "::error::当前触发的 commit（${COMMIT_SHA}）没有关联任何 Tag，已停止构建与发版。请先为该 commit 打 Tag，或在手动触发时直接选择已有 Tag。"
+            exit 1
+          fi
+
+          echo "Resolved release version: ${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: [prepare]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -28,172 +59,165 @@ jobs:
           - { goos: android, goarch: arm64, ndk: aarch64-linux-android34, output: arm64-v8 }
 
     steps:
-    - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
 
-    - name: Set up Go
-      if: ${{ matrix.jobs.goversion == '' }}
-      uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-      with:
-        go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
-        go-version: '1.26'
+      - name: Set up Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          go-version: '1.26'
 
-    - name: Set up Go
-      if: ${{ matrix.jobs.goversion != '' && matrix.jobs.goversion != 'custom' }}
-      uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-      with:
-        go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
-        go-version: ${{ matrix.jobs.goversion }}
+      - name: Verify Go installation
+        run: |
+          go version
+          go env
 
-    - name: Set up Go1.26 loongarch abi1
-      if: ${{ matrix.jobs.goarch == 'loong64' && matrix.jobs.abi == '1' }}
-      uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-      with:
-        go-download-base-url: 'https://github.com/MetaCubeX/loongarch64-golang/releases/download/1.26.0'
-        go-version: 1.26.0
+      - name: Set variables
+        run: |
+          echo "VERSION=${{ needs.prepare.outputs.version }}" >> "$GITHUB_ENV"
+          echo "BUILDTIME=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$GITHUB_ENV"
+          echo "CGO_ENABLED=0" >> "$GITHUB_ENV"
+          echo "BUILDTAG=-extldflags --static" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
 
-    - name: Verify Go installation
-      run: go version
+      - name: Setup NDK
+        if: ${{ matrix.jobs.goos == 'android' }}
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r29-beta1
 
-    - name: Verify Go env
-      run: go env
+      - name: Set NDK path
+        if: ${{ matrix.jobs.goos == 'android' }}
+        run: |
+          echo "CC=${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.jobs.ndk }}-clang" >> "$GITHUB_ENV"
+          echo "CGO_ENABLED=1" >> "$GITHUB_ENV"
+          echo "BUILDTAG=" >> "$GITHUB_ENV"
 
-    - name: Set variables
-      run: |
-        VERSION="${GITHUB_REF_NAME,,}-$(git rev-parse --short HEAD)"
-        VERSION="${VERSION//\//-}"
-        PackageVersion="$(curl -s "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" | jq -r '.tag_name' | sed 's/v//g' | awk -F '.' '{$NF = $NF + 1; print}' OFS='.').${VERSION/-/.}"
-        if [ -n "${{ github.event.inputs.version }}" ]; then
-          VERSION=${{ github.event.inputs.version }}
-          PackageVersion="${VERSION#v}"
-        fi
-        echo "VERSION=${VERSION}" >> $GITHUB_ENV
-        echo "PackageVersion=${PackageVersion}" >> $GITHUB_ENV
-      
-        echo "BUILDTIME=$(date)" >> $GITHUB_ENV
-        echo "CGO_ENABLED=0" >> $GITHUB_ENV
-        echo "BUILDTAG=-extldflags --static" >> $GITHUB_ENV
-        echo "GOTOOLCHAIN=local" >> $GITHUB_ENV
+      - name: Update CA
+        run: |
+          sudo apt-get update && sudo apt-get install -y ca-certificates
+          sudo update-ca-certificates
+          cp -f /etc/ssl/certs/ca-certificates.crt component/ca/ca-certificates.crt
 
-    - name: Setup NDK
-      if: ${{ matrix.jobs.goos == 'android' }}
-      uses: nttld/setup-ndk@v1
-      id: setup-ndk
-      with:
-        ndk-version: r29-beta1
+      - name: Build core
+        env:
+          GOOS: ${{ matrix.jobs.goos }}
+          GOARCH: ${{ matrix.jobs.goarch }}
+          GOAMD64: ${{ matrix.jobs.goamd64 }}
+        run: |
+          go env
+          go build -v -tags "with_gvisor" -trimpath -ldflags "${BUILDTAG} -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid="
+          if [ "${{ matrix.jobs.goos }}" = "windows" ]; then
+            cp mihomo.exe mihomo-${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}.exe
+            zip -r mihomo-${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}-${VERSION}.zip mihomo-${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}.exe
+          else
+            cp mihomo mihomo-${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}
+            gzip -c mihomo-${{ matrix.jobs.goos }}-${{ matrix.jobs.output }} > mihomo-${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}-${VERSION}.gz
+            rm mihomo-${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}
+          fi
 
-    - name: Set NDK path
-      if: ${{ matrix.jobs.goos == 'android' }}
-      run: |
-        echo "CC=${{steps.setup-ndk.outputs.ndk-path}}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{matrix.jobs.ndk}}-clang" >> $GITHUB_ENV
-        echo "CGO_ENABLED=1" >> $GITHUB_ENV
-        echo "BUILDTAG=" >> $GITHUB_ENV
+      - name: Save version
+        shell: bash
+        run: |
+          echo "${VERSION}" > version.txt
 
-    - name: Test
-      if: ${{ matrix.jobs.test == 'test' }}
-      run: |
-        export SKIP_CONCURRENT_TEST=1
-        export SKIP_INTEROP_TEST=1
-        go test ./...
-        echo "---test with_gvisor---"
-        go test ./... -tags "with_gvisor" -count=1
+      - name: Archive production artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}"
+          path: |
+            mihomo*.zip
+            mihomo*.gz
+            version.txt
 
-    - name: Update CA
-      run: |
-        sudo apt-get update && sudo apt-get install ca-certificates
-        sudo update-ca-certificates
-        cp -f /etc/ssl/certs/ca-certificates.crt component/ca/ca-certificates.crt
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
-    - name: Build core
-      env:
-        GOOS: ${{matrix.jobs.goos}}
-        GOARCH: ${{matrix.jobs.goarch}}
-        GOAMD64: ${{matrix.jobs.goamd64}}
-        GO386: ${{matrix.jobs.go386}}
-        GOARM: ${{matrix.jobs.goarm}}
-        GOMIPS: ${{matrix.jobs.gomips}}
-      run: |
-        go env
-        go build -v -tags "with_gvisor" -trimpath -ldflags "${BUILDTAG} -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid="
-        if [ "${{matrix.jobs.goos}}" = "windows" ]; then
-          cp mihomo.exe mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}.exe
-          zip -r mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.zip mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}.exe
-        else
-          cp mihomo mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}
-          gzip -c mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}} > mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.gz
-          rm mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}
-        fi
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: bin/
+          merge-multiple: true
 
-    - name: Package DEB
-      if: matrix.jobs.debian != ''
-      run: |
-        set -xeuo pipefail
-        sudo gem install fpm
-        cp .github/release/.fpm_systemd .fpm
+      - name: Calculate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd bin/
+          find . -maxdepth 1 -type f ! -name "checksums.txt" ! -name "version.txt" -printf '%f\n' | sort | xargs sha256sum > checksums.txt
+          cat checksums.txt
 
-        fpm -t deb \
-          -v "${PackageVersion}" \
-          -p "mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.deb" \
-          --architecture ${{ matrix.jobs.debian }} \
-          mihomo=/usr/bin/mihomo
+      - name: Generate release notes
+        shell: bash
+        run: |
+          set -euo pipefail
 
-    - name: Package RPM
-      if: matrix.jobs.rpm != ''
-      run: |
-        set -xeuo pipefail
-        sudo gem install fpm
-        cp .github/release/.fpm_systemd .fpm
+          VERSION="${{ needs.prepare.outputs.version }}"
+          BUILD_TIME="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S CST')"
 
-        fpm -t rpm \
-          -v "${PackageVersion}" \
-          -p "mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.rpm" \
-          --architecture ${{ matrix.jobs.rpm }} \
-          mihomo=/usr/bin/mihomo
+          # 提取基准上游版本号（例如 v1.19.35-sshki -> v1.19.35）
+          BASE_VERSION="${VERSION%%-sshki*}"
+          if [ "${BASE_VERSION}" = "${VERSION}" ] || ! git rev-parse -q --verify "refs/tags/${BASE_VERSION}" >/dev/null 2>&1; then
+            BASE_VERSION="$(git describe --tags --abbrev=0 --exclude='*-sshki*' "${VERSION}" 2>/dev/null || true)"
+          fi
 
-    - name: Package Pacman
-      if: matrix.jobs.pacman != ''
-      run: |
-        set -xeuo pipefail
-        sudo gem install fpm
-        sudo apt-get update && sudo apt-get install -y libarchive-tools
-        cp .github/release/.fpm_systemd .fpm
+          # 查找按版本号排序紧邻当前版本之前的 v*-sshki* Tag，用于生成对比链接
+          ALL_SSHKI_TAGS="$(git tag -l --sort=-v:refname 'v*-sshki*')"
+          PREV_TAG="$(printf '%s\n' "${ALL_SSHKI_TAGS}" | awk -v cur="${VERSION}" 'found {print; exit} $0 == cur {found=1}')"
 
-        fpm -t pacman \
-          -v "${PackageVersion}" \
-          -p "mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.pkg.tar.zst" \
-          --architecture ${{ matrix.jobs.pacman }} \
-          mihomo=/usr/bin/mihomo
+          {
+            echo "## 版本信息"
+            echo ""
+            echo "- **当前版本**：\`${VERSION}\`"
+            if [ -n "${BASE_VERSION}" ] && [ "${BASE_VERSION}" != "${VERSION}" ]; then
+              echo "- **基于上游版本**：[\`${BASE_VERSION}\`](https://github.com/MetaCubeX/mihomo/releases/tag/${BASE_VERSION})"
+            fi
+            echo "- **构建时间**：${BUILD_TIME}"
+            echo ""
+            echo "## 定制修改说明"
+            echo ""
+            echo "1. **SSH 出站支持 \`keyboard-interactive\` 认证**：支持通过 \`keyboard-interactive\`、\`keyboard-interactive-responses\`（按提示映射）及 \`keyboard-interactive-default-response\`（默认兜底）自动应答，兼容仅提供 keyboard-interactive 认证的 SSH 服务端。"
+            echo "2. **恢复 \`/proxies\` 接口对 \`proxy-provider\` 节点的兼容**：修复 mihomo v1.19.28+ 移除 \`proxiesWithProviders\` 后，现有客户端无法对 \`selector\` 组内订阅节点单独测速、整组测速无法逐个刷新的问题。"
+            echo ""
+            echo "## 构建产物"
+            echo ""
+            echo "- \`mihomo-windows-amd64-${VERSION}.zip\`：Windows amd64（\`GOAMD64=v3\`）"
+            echo "- \`mihomo-android-arm64-v8-${VERSION}.gz\`：Android arm64-v8（NDK \`r29-beta1\` / \`android34\`）"
+            echo "- \`checksums.txt\`：产物 SHA-256 校验和"
+            echo ""
+            if [ -n "${BASE_VERSION}" ] && [ "${BASE_VERSION}" != "${VERSION}" ] && git rev-parse -q --verify "refs/tags/${BASE_VERSION}" >/dev/null 2>&1; then
+              CUSTOM_COMMITS="$(git log --no-merges --pretty=format:'- %h %s (%an)' "${BASE_VERSION}..${VERSION}")"
+              if [ -n "${CUSTOM_COMMITS}" ]; then
+                echo "## 相对上游 \`${BASE_VERSION}\` 的定制提交"
+                echo ""
+                printf '%s\n\n' "${CUSTOM_COMMITS}"
+              fi
+            fi
+            if [ -n "${PREV_TAG}" ]; then
+              echo "**与上一版定制版完整对比**：https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${VERSION}"
+            fi
+          } > release.md
 
-    - name: Pack Golang Toolchain
-      if: ${{ matrix.jobs.goversion == '' && matrix.jobs.tarball == 'tarball' }}
-      run: |
-        mkdir -p $GITHUB_WORKSPACE/toolchain/go
-        cp -r $(go env GOROOT)/* $GITHUB_WORKSPACE/toolchain/go/
-        cd $GITHUB_WORKSPACE/toolchain/
-        tar -czf $GITHUB_WORKSPACE/toolchain.tar.gz .
-        rm -rf $GITHUB_WORKSPACE/toolchain
+          cat release.md
 
-    - name: Pack GoMod Vendor
-      if: ${{ matrix.jobs.goversion == '' && matrix.jobs.tarball == 'tarball' }}
-      run: |
-        go mod vendor
-        tar -czf $GITHUB_WORKSPACE/vendor.tar.gz vendor
-
-    - name: Save version
-      run: |
-        echo ${VERSION} > version.txt
-      shell: bash
-
-    - name: Archive production artifacts
-      uses: actions/upload-artifact@v7
-      with:
-        name: "${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}"
-        path: |
-          mihomo*.gz
-          mihomo*.deb
-          mihomo*.rpm
-          mihomo*.pkg.tar.zst
-          mihomo*.zip
-          toolchain.tar.gz
-          vendor.tar.gz
-          version.txt
-          checksums.txt
+      - name: Upload Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.version }}
+          name: mihomo ${{ needs.prepare.outputs.version }} (SSH KI & /proxies 兼容版)
+          files: |
+            bin/mihomo*.zip
+            bin/mihomo*.gz
+            bin/checksums.txt
+          body_path: release.md
+          fail_on_unmatched_files: true
